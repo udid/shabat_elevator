@@ -33,9 +33,15 @@
           <h1 class="brand-title">מעלית שבת<span class="brand-dot" aria-hidden="true">.</span></h1>
         </a>
         <p class="brand-address">מנחם בגין 17 גבעת שמואל</p>
+      </div>
+      <div class="header-statuses">
         <div class="detector-connection" id="detector-connection" data-status="checking" role="status" aria-live="polite" aria-atomic="true">
           <span class="connection-dot" aria-hidden="true"></span><span id="detector-connection-label">בודק חיבור לגלאי…</span>
         </div>
+        <div class="wake-status" id="wake-status" role="status" aria-atomic="true" aria-describedby="wake-description">
+          <span class="connection-dot" aria-hidden="true"></span><span id="wake-label">בודק שמירת מסך דולק…</span>
+        </div>
+        <span id="wake-description" hidden>מופעל אוטומטית כשהדפדפן תומך בכך והאתר גלוי.</span>
       </div>
       <div class="header-actions">
         <button class="icon-button" id="fullscreen-button" type="button" aria-label="מעבר למסך מלא" title="מסך מלא"><svg class="icon" aria-hidden="true"><use href="#icon-expand"/></svg></button>
@@ -46,8 +52,6 @@
             <div class="settings-controls">
             <button class="demo-button" id="demo-button" type="button" aria-pressed="false" disabled><span aria-hidden="true">▷</span><span id="demo-button-label">הפעלת הדגמה</span></button>
             <p>תצוגת ניסיון שמסתיימת אחרי שני מחזורים.</p>
-            <div class="wake-status" id="wake-status" role="status" aria-atomic="true" aria-describedby="wake-description"><span class="wake-dot" aria-hidden="true"></span><span id="wake-label">השארת מסך דולק אוטומטית</span></div>
-            <p id="wake-description">מופעל אוטומטית כשהדפדפן תומך בכך והאתר גלוי.</p>
             <p class="settings-update" id="last-update-field" hidden>עדכון אחרון: <strong id="last-update" dir="ltr">—</strong></p>
             </div>
             <section class="route-panel" aria-labelledby="route-heading">

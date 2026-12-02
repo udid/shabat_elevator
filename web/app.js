@@ -350,6 +350,7 @@ function renderWakeState() {
     retry: ['המסך עלול להיכבות', 'שמירת המסך דולק אינה פעילה כרגע. האתר ינסה שוב אוטומטית.'],
   };
   $('wake-status').dataset.status = status;
+  $('wake-status').title = messages[status][1];
   setText('wake-label', messages[status][0]);
   setText('wake-description', messages[status][1]);
 }
@@ -374,8 +375,7 @@ function scheduleWakeRetry() {
   if (!supportsWakeLock() || document.visibilityState !== 'visible'
     || state.wakeLock || state.wakePending || state.wakeRetryTimer !== null) return;
   showWakeNotice();
-  // A refusal or system release can reflect power-saving policy. Retry at a
-  // bounded rate, only while visible, instead of immediately requesting again.
+  // Back off after refusals or short-lived grants from the browser.
   state.wakeRetryTimer = setTimeout(() => {
     state.wakeRetryTimer = null;
     acquireWakeLock();
@@ -394,11 +394,17 @@ async function acquireWakeLock() {
     if (document.visibilityState !== 'visible') { await lock.release(); return; }
     if (lock.released) return;
     state.wakeLock = lock;
+    const acquiredAt = performance.now();
     state.wakeNoticeShown = false;
     if ($('wake-dialog').open) $('wake-dialog').close();
     lock.addEventListener('release', () => {
       if (state.wakeLock !== lock) return;
       state.wakeLock = null;
+      // Renew a long-held lock before the phone's idle timeout can take over.
+      if (document.visibilityState === 'visible' && performance.now() - acquiredAt >= WAKE_RETRY_MS) {
+        acquireWakeLock();
+        return;
+      }
       renderWakeState();
       scheduleWakeRetry();
     });

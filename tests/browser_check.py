@@ -107,6 +107,16 @@ def main():
             expect(page.locator("#detector-connection-label")).to_have_text(label)
             expect(page.locator("#detector-connection")).to_be_visible()
 
+        def expect_wake_color(page, connected_color, *, active):
+            label = page.locator("#wake-label")
+            dot = page.locator("#wake-status .connection-dot")
+            if active:
+                expect(label).to_have_css("color", connected_color)
+                expect(dot).to_have_css("background-color", connected_color)
+            else:
+                expect(label).not_to_have_css("color", connected_color)
+                expect(dot).not_to_have_css("background-color", connected_color)
+
         def expect_wake_dialog(page, *, unsupported=False):
             dialog = page.locator("#wake-dialog")
             expect(dialog).to_be_visible()
@@ -181,6 +191,10 @@ def main():
         demo_live = {"mode": "live", "sourceConnected": True, "lastArrivalAt": "2026-10-09T14:57:00Z",
                      "cycleSeconds": 570, "lastSeenAt": "2026-10-09T14:59:58Z", "measurementStatus": "tracking"}
         context, page = prepare(320, 640, active=True, live_state=demo_live)
+        expect_connection(page, "connected", "מחובר לגלאי")
+        connected_color = page.locator("#detector-connection-label").evaluate("e => getComputedStyle(e).color")
+        expect(page.locator("#detector-connection .connection-dot")).to_have_css("background-color", connected_color)
+        expect_wake_color(page, connected_color, active=True)
         page.locator("#floor-select").select_option("6")
         real_anchor = page.locator("#last-arrival").inner_text()
         toggle_demo(page)
@@ -213,6 +227,14 @@ def main():
             expect(page.locator("#countdown")).to_have_text(re.compile(r"\d{2}:\d{2}"))
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), f"Horizontal overflow on {name}"
             assert page.evaluate("document.documentElement.scrollHeight <= innerHeight"), f"Vertical overflow on {name}"
+            expect(page.locator("#settings-panel")).not_to_be_visible()
+            wake = page.locator(".site-header #detector-connection + #wake-status")
+            expect(wake).to_have_attribute("data-status", "active")
+            expect(wake).to_be_in_viewport(ratio=1)
+            detector_box = page.locator("#detector-connection").bounding_box()
+            wake_box = wake.bounding_box()
+            assert wake_box["x"] + wake_box["width"] <= detector_box["x"] + 1, f"Status indicators overlap on {name}"
+            assert abs(wake_box["y"] - detector_box["y"]) < min(wake_box["height"], detector_box["height"]), f"Status indicators wrap on {name}"
             for selector in ("#floor-select", "#countdown", "#current-floor", "#last-arrival", "#cycle-duration", "#mode-tag", "#mode-copy", "#candle-time", "#havdalah-time", "#parasha-name", "#parasha-detail", "#hebrew-date", "#gregorian-date", "#wall-clock", "#weather-temperature", "#fullscreen-button", "#settings-button", "#detector-connection"):
                 # CSS-scaled digits can yield an intersection ratio a few float ulps below 1.
                 expect(page.locator(selector)).to_be_in_viewport(ratio=0.999999 if selector == "#countdown" else 1)
@@ -233,8 +255,7 @@ def main():
             page.keyboard.press("Enter")
             expect(page.locator("#settings-panel")).to_be_in_viewport(ratio=1)
             expect(page.locator("#wake-button")).to_have_count(0)
-            expect(page.locator("#wake-status")).to_be_in_viewport(ratio=1)
-            expect(page.locator("#wake-status")).to_have_attribute("data-status", "active")
+            expect(page.locator("#settings-panel #wake-status")).to_have_count(0)
             for selector in ("#route-heading", "#even-route", "#odd-route", ".route-caption"):
                 expect(page.locator(selector)).to_be_in_viewport(ratio=1)
             assert page.locator("#even-route .stop-node").evaluate_all("nodes => nodes.map(node => Number(node.dataset.floor))") == [0, 12, 10, 8, 6, 4, 2, -1]
@@ -294,12 +315,12 @@ def main():
         page.locator("#floor-select").select_option("7")
         expect(page.locator("#countdown")).to_have_text("בקומה שלכם")
         assert page.evaluate("wakeTest.requests") == 1
-        page.locator("#settings-button").click()
+        expect(page.locator("#settings-panel")).not_to_be_visible()
         expect(page.locator("#wake-button")).to_have_count(0)
         expect(page.locator("#wake-status")).to_have_attribute("data-status", "retry")
         expect(page.locator("#wake-label")).to_have_text("המסך עלול להיכבות")
         expect(page.locator("#wake-status")).to_be_in_viewport(ratio=1)
-        assert page.locator('#settings-panel').evaluate('e => e.scrollHeight <= e.clientHeight + 1 && e.scrollWidth <= e.clientWidth + 1'), "Denied wake-lock status overflows small-phone settings"
+        expect_wake_color(page, connected_color, active=False)
         expect(page.locator("#toast")).not_to_be_visible()
         assert page.evaluate("wakeTest.requests") == 1
         page.clock.run_for(30_000)
@@ -316,6 +337,7 @@ def main():
         expect(page.locator("#wake-status")).to_have_attribute("data-status", "active")
         expect(page.locator("#wake-dialog")).not_to_be_visible()
         assert page.evaluate("wakeTest.requests") == 4
+        expect_wake_color(page, connected_color, active=True)
         assert page.evaluate("wakeTest.hiddenRequests") == 0
         context.close()
         print("PASS: persistent wake guidance fits small phones, explains recovery, and stays dismissed during bounded retries")
@@ -354,6 +376,7 @@ def main():
         page.evaluate("wakeTest.locks[0].dispatchEvent(new Event('release'))")
         expect(page.locator("#wake-status")).to_have_attribute("data-status", "active")
         expect(page.locator("#wake-dialog")).not_to_be_visible()
+        page.clock.fast_forward(90 * 60_000)
         page.evaluate("wakeTest.setVisibility('hidden')")
         expect(page.locator("#wake-status")).to_have_attribute("data-status", "hidden")
         expect(page.locator("#wake-dialog")).not_to_be_visible()
@@ -384,17 +407,47 @@ def main():
         expect(page.locator("#wake-dialog")).not_to_be_visible()
         assert page.evaluate("wakeTest.requests") == 5
         assert page.evaluate("wakeTest.hiddenRequests") == 0
+
+        # After a long session, a visible release should recover before the idle screen can turn off.
+        page.clock.fast_forward(90 * 60_000)
+        assert page.evaluate("wakeTest.requests") == 5
+        page.locator("#settings-button").click()
+        page.evaluate("wakeTest.mode = 'pending'")
+        page.evaluate("wakeTest.locks.at(-1).release()")
+        assert page.evaluate("wakeTest.requests") == 6
+        expect(page.locator("#wake-status")).to_have_attribute("data-status", "pending")
+        expect(page.locator("#wake-dialog")).not_to_be_visible()
+        page.evaluate("wakeTest.resolve()")
+        expect(page.locator("#wake-status")).to_have_attribute("data-status", "active")
+        expect(page.locator("#settings-panel")).to_be_visible()
+        expect(page.locator("#wake-dialog")).not_to_be_visible()
+
+        # If the immediate recovery is denied, show guidance and resume bounded retries.
+        page.clock.fast_forward(30_000)
+        page.evaluate("wakeTest.mode = 'denied'")
+        page.evaluate("wakeTest.locks.at(-1).release()")
+        expect_wake_dialog(page)
+        assert page.evaluate("wakeTest.requests") == 7
+        page.clock.run_for(15_000)
+        assert page.evaluate("wakeTest.requests") == 7
+        page.evaluate("wakeTest.mode = 'granted'")
+        page.clock.run_for(15_000)
+        expect(page.locator("#wake-status")).to_have_attribute("data-status", "active")
+        expect(page.locator("#wake-dialog")).not_to_be_visible()
+        assert page.evaluate("wakeTest.requests") == 8
         context.close()
 
         for wake_mode in ("unsupported", "insecure"):
-            context, page = prepare(wake_mode=wake_mode)
+            context, page = prepare(320, 640, wake_mode=wake_mode)
             expect_wake_dialog(page, unsupported=True)
             page.locator("#wake-dialog-close").click()
             expect(page.locator("#wake-dialog")).not_to_be_visible()
-            page.locator("#settings-button").click()
+            expect(page.locator("#settings-panel")).not_to_be_visible()
             expect(page.locator("#wake-button")).to_have_count(0)
             expect(page.locator("#wake-status")).to_have_attribute("data-status", "unsupported")
             expect(page.locator("#wake-label")).to_contain_text("אינה נתמכת")
+            expect(page.locator("#wake-label")).to_be_in_viewport(ratio=1)
+            expect_wake_color(page, connected_color, active=False)
             page.evaluate("async () => { await wakeTest.setVisibility('hidden'); await wakeTest.setVisibility('visible'); }")
             page.clock.run_for(90_000)
             assert page.evaluate("wakeTest.requests") == 0
@@ -402,12 +455,15 @@ def main():
             expect(page.locator("#toast")).not_to_be_visible()
             context.close()
 
-        context, page = prepare(wake_mode="pending")
+        context, page = prepare(320, 640, wake_mode="pending")
         expect(page.locator("#wake-status")).to_have_attribute("data-status", "pending")
         expect(page.locator("#wake-dialog")).not_to_be_visible()
         expect(page.locator("#wake-label")).to_have_text("מבקש להשאיר מסך דולק…")
+        expect(page.locator("#wake-label")).to_be_in_viewport(ratio=1)
+        expect_wake_color(page, connected_color, active=False)
         page.evaluate("wakeTest.setVisibility('hidden')")
         expect(page.locator("#wake-status")).to_have_attribute("data-status", "hidden")
+        expect_wake_color(page, connected_color, active=False)
         expect(page.locator("#wake-dialog")).not_to_be_visible()
         page.evaluate("wakeTest.resolve()")
         assert page.evaluate("wakeTest.releases") == 1
