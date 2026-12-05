@@ -79,10 +79,14 @@ class AnalyticsTests(unittest.TestCase):
         self.assertIsNone(hours[-3]["uniqueVisitors"])
         self.assertIsNone(hours[-3]["averageConcurrent"])
         self.assertEqual(hours[-3]["coverageSeconds"], 0)
+        self.assertIsNone(hours[-3]["floorMetrics"])
         self.assertEqual(hours[-2]["uniqueVisitors"], 0)
         self.assertEqual(hours[-2]["averageConcurrent"], 0)
         self.assertEqual(hours[-2]["coverageSeconds"], 3600)
         self.assertFalse(hours[-2]["partial"])
+        self.assertEqual(hours[-2]["floorMetrics"], {
+            "coverageSeconds": 3600, "countsAvailable": True, "partial": False, "values": {},
+        })
 
     def test_instantaneous_report_has_count_but_no_average_yet(self):
         analytics = self.create()
@@ -338,6 +342,79 @@ class AnalyticsTests(unittest.TestCase):
         self.assertEqual(sum(row["activeNow"] for row in usage["floors"]), 0)
         self.assertEqual(sum(row["usageSeconds"] for row in usage["floors"]), 270)
 
+    def test_floor_lines_count_distinct_reporters_and_simultaneous_activity_per_floor(self):
+        analytics = self.create()
+        analytics.record(A, floor=-1)
+        analytics.record(A, floor=-1)
+        analytics.record(B, floor=0)
+        first = analytics.snapshot()["hours"][-1]["floorMetrics"]
+        self.assertEqual(first["values"]["-1"], {
+            "uniqueVisitors": 1, "peakConcurrent": 1, "averageConcurrent": None,
+        })
+        self.at(15)
+        analytics.record(A, floor=0)
+        self.at(30)
+        analytics.record(A, floor=-1)
+        analytics.record(B, floor=None)
+        analytics.record(C, floor=None)
+        self.at(45)
+        analytics.record(A, floor=None)
+        analytics.record(C)
+        self.at(60)
+        hour = analytics.snapshot()["hours"][-1]
+        self.assertEqual(hour["uniqueVisitors"], 3)
+        self.assertEqual(hour["floorMetrics"], {
+            "coverageSeconds": 60, "countsAvailable": True, "partial": True,
+            "values": {
+                "-1": {"uniqueVisitors": 1, "peakConcurrent": 1, "averageConcurrent": .5},
+                "0": {"uniqueVisitors": 2, "peakConcurrent": 2, "averageConcurrent": .75},
+            },
+        })
+
+    def test_floor_peaks_cross_hour_boundaries_without_counting_extra_unique_reports(self):
+        self.at(3570)
+        analytics = self.create()
+        analytics.record(A, floor=12)
+        self.at(3630)
+        analytics.record(B, floor=12)
+        self.at(3720)
+        previous, current = analytics.snapshot()["hours"][-2:]
+        self.assertEqual(previous["floorMetrics"]["values"]["12"], {
+            "uniqueVisitors": 1, "peakConcurrent": 1, "averageConcurrent": 1,
+        })
+        self.assertEqual(current["floorMetrics"]["values"]["12"], {
+            "uniqueVisitors": 1, "peakConcurrent": 2, "averageConcurrent": 1.25,
+        })
+
+    def test_duration_only_hours_survive_upgrade_with_unknown_counts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "analytics.sqlite3"
+            with closing(sqlite3.connect(path)) as database, database:
+                database.executescript("""
+                    CREATE TABLE floor_hours (
+                        start INTEGER PRIMARY KEY, coverage_seconds REAL NOT NULL,
+                        reported INTEGER NOT NULL, usage_seconds TEXT NOT NULL
+                    );
+                    CREATE TABLE current_visitors (visitor TEXT PRIMARY KEY, hour INTEGER NOT NULL);
+                """)
+                hour = int(self.start.timestamp())
+                database.execute("INSERT INTO floor_hours VALUES (?, 30, 1, ?)", (hour, '{"7":15}'))
+                database.execute("INSERT INTO current_visitors VALUES (?, ?)", (A, hour))
+            self.at(60)
+            with closing(self.create(path)) as analytics:
+                analytics.record(A, floor=7)
+                self.at(90)
+                legacy = analytics.snapshot()["hours"][-1]["floorMetrics"]
+                self.assertEqual(legacy, {
+                    "coverageSeconds": 60, "countsAvailable": False, "partial": True,
+                    "values": {"7": {"uniqueVisitors": None, "peakConcurrent": None, "averageConcurrent": .75}},
+                })
+                self.at(3600)
+                analytics.record(A, floor=7)
+                current = analytics.snapshot()["hours"][-1]["floorMetrics"]
+                self.assertTrue(current["countsAvailable"])
+                self.assertEqual(current["values"]["7"]["uniqueVisitors"], 1)
+
     def test_missing_invalid_and_explicitly_unselected_floors_are_distinct(self):
         analytics = self.create()
         analytics.record(A)
@@ -365,7 +442,16 @@ class AnalyticsTests(unittest.TestCase):
             with closing(self.create(path)) as second:
                 second.record(A, floor=12)
                 self.at(150)
-                usage = second.snapshot()["floorUsage"]
+                snapshot = second.snapshot()
+                usage = snapshot["floorUsage"]
+                self.assertEqual(snapshot["hours"][-1]["floorMetrics"]["values"]["12"], {
+                    "uniqueVisitors": 1, "peakConcurrent": 1, "averageConcurrent": 1,
+                })
+                second.record(A, floor=0)
+                second.record(A, floor=12)
+                floor_values = second.snapshot()["hours"][-1]["floorMetrics"]["values"]
+                self.assertEqual(floor_values["12"]["uniqueVisitors"], 1)
+                self.assertEqual(floor_values["0"]["uniqueVisitors"], 1)
                 self.assertEqual(usage["collectionStartedAt"], "2026-10-24T00:00:00Z")
                 self.assertEqual(next(row["usageSeconds"] for row in usage["floors"] if row["floor"] == 12), 90)
                 self.assertEqual(usage["coverageSeconds"], 90)

@@ -8,10 +8,13 @@ import json
 import logging
 import math
 import os
+import time
+from collections import deque
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import ip_address
 from pathlib import Path
-from threading import Thread
+from threading import Lock, Thread
 from urllib.parse import parse_qs, urlsplit
 
 from .analytics import FLOORS, UNREPORTED_FLOOR, VisitorAnalytics
@@ -41,15 +44,50 @@ def load_env(path):
                 os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
 
 
+class StatsAccess:
+    """Limit guesses per client and across the listener, using only short-lived memory."""
+
+    window_seconds = 300
+    client_limit = 5
+    total_limit = 60
+
+    def __init__(self, password):
+        self._password = password.encode("utf-8") if password and not password.startswith("replace-") else None
+        self._failures = deque()
+        self._lock = Lock()
+
+    def check(self, authorization, client):
+        if self._password is None:
+            return 503, 0
+        scheme, _, password = authorization.partition(" ")
+        if scheme.lower() != "bearer" or not password:
+            return 401, 0
+        with self._lock:
+            now = time.monotonic()
+            cutoff = now - self.window_seconds
+            while self._failures and self._failures[0][0] <= cutoff:
+                self._failures.popleft()
+            recent = [timestamp for timestamp, address in self._failures if address == client]
+            if len(recent) >= self.client_limit:
+                return 429, math.ceil(recent[0] - cutoff)
+            if len(self._failures) >= self.total_limit:
+                return 429, math.ceil(self._failures[0][0] - cutoff)
+            if hmac.compare_digest(password.encode("utf-8"), self._password):
+                return 200, 0
+            self._failures.append((now, client))
+            return 401, 0
+
+
 class DashboardHandler(SimpleHTTPRequestHandler):
     cache_control = "no-cache"
     extensions_map = {**SimpleHTTPRequestHandler.extensions_map, ".js": "text/javascript; charset=utf-8",
                       ".json": "application/json; charset=utf-8", ".html": "text/html; charset=utf-8",
                       ".css": "text/css; charset=utf-8"}
 
-    def __init__(self, *args, store, config, token="", allowed_origin="", analytics=None, **kwargs):
+    def __init__(self, *args, store, config, stats_access, token="", allowed_origin="", analytics=None, **kwargs):
         self.store, self.config, self.token = store, config, token
         self.analytics = analytics
+        self.stats_access = stats_access
         self.allowed_origin = allowed_origin
         super().__init__(*args, directory=str(ROOT / "web"), **kwargs)
 
@@ -60,15 +98,52 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         if self.allowed_origin and self.headers.get("Origin") == self.allowed_origin:
             self.send_header("Access-Control-Allow-Origin", self.allowed_origin)
             self.send_header("Vary", "Origin")
+            if urlsplit(self.path).path == "/api/analytics":
+                self.send_header("Access-Control-Expose-Headers", "X-Stats-Authenticated, Retry-After")
         super().end_headers()
 
-    def send_json(self, value, status=200):
+    def send_json(self, value, status=200, *, headers=None):
         payload = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))
+        for name, content in (headers or {}).items():
+            self.send_header(name, content)
         self.end_headers()
         self.wfile.write(payload)
+
+    def stats_client_address(self):
+        return self.client_address[0]
+
+    def serve_analytics(self, query):
+        self.cache_control = "no-store"
+        status, retry_after = self.stats_access.check(self.headers.get("Authorization", ""), self.stats_client_address())
+        if status == 401:
+            self.send_json({"error": "Unauthorized"}, 401, headers={"WWW-Authenticate": 'Bearer realm="Stats"'})
+            return
+        if status == 429:
+            self.send_json({"error": "Too many attempts"}, 429, headers={"Retry-After": str(retry_after)})
+            return
+        if status == 503:
+            self.send_json({"available": False, "error": "Stats access is not configured"}, 503)
+            return
+        headers = {"X-Stats-Authenticated": "1"}
+        try:
+            params = parse_qs(query, keep_blank_values=True, max_num_fields=2)
+            if any(key not in ("start", "end") or len(values) != 1
+                   for key, values in params.items()):
+                raise ValueError("Use start and end date parameters only")
+            if self.analytics is None:
+                self.send_json({"available": False, "error": "Visitor analytics is unavailable"}, 503, headers=headers)
+                return
+            result = self.analytics.snapshot(**{key: value[0] for key, value in params.items()})
+        except ValueError as error:
+            self.send_json({"error": str(error)}, 400, headers=headers)
+            return
+        except Exception:
+            self.send_json({"available": False, "error": "Visitor analytics is unavailable"}, 503, headers=headers)
+            return
+        self.send_json(result, headers=headers)
 
     def do_GET(self):
         url = urlsplit(self.path)
@@ -95,23 +170,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             state["monitorOnly"] = self.config.get("monitorOnly", False)
             self.send_json(state)
         elif path == "/api/analytics":
-            self.cache_control = "no-store"
-            try:
-                params = parse_qs(url.query, keep_blank_values=True, max_num_fields=2)
-                if any(key not in ("start", "end") or len(values) != 1
-                       for key, values in params.items()):
-                    raise ValueError("Use start and end date parameters only")
-                if self.analytics is None:
-                    self.send_json({"available": False, "error": "Visitor analytics is unavailable"}, 503)
-                    return
-                result = self.analytics.snapshot(**{key: value[0] for key, value in params.items()})
-            except ValueError as error:
-                self.send_json({"error": str(error)}, 400)
-                return
-            except Exception:
-                self.send_json({"available": False, "error": "Visitor analytics is unavailable"}, 503)
-                return
-            self.send_json(result)
+            self.serve_analytics(url.query)
         elif path == "/api/health":
             self.send_json({"ok": True, "sourceMode": self.config["sourceMode"]})
         elif path == "/config.json":
@@ -135,8 +194,10 @@ class DashboardHandler(SimpleHTTPRequestHandler):
     def do_OPTIONS(self):
         self.send_response(204)
         if urlsplit(self.path).path == "/api/analytics":
+            self.cache_control = "no-store"
             self.send_header("Allow", "GET, OPTIONS")
             self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Authorization")
         else:
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
@@ -175,6 +236,16 @@ class PublicDashboardHandler(DashboardHandler):
     cache_control = "no-store"
     public_paths = frozenset(("/api/state", "/api/health", "/api/analytics"))
 
+    def stats_client_address(self):
+        # This listener is bound to loopback behind the Cloudflare tunnel.
+        forwarded = self.headers.get("CF-Connecting-IP")
+        if forwarded:
+            try:
+                return str(ip_address(forwarded))
+            except ValueError:
+                pass
+        return super().stats_client_address()
+
     def do_GET(self):
         if urlsplit(self.path).path in self.public_paths:
             super().do_GET()
@@ -182,7 +253,10 @@ class PublicDashboardHandler(DashboardHandler):
             self.send_json({"error": "Not found"}, 404)
 
     def do_OPTIONS(self):
-        if urlsplit(self.path).path not in self.public_paths:
+        path = urlsplit(self.path).path
+        if path == "/api/analytics":
+            return super().do_OPTIONS()
+        if path not in self.public_paths:
             self.send_json({"error": "Not found"}, 404)
             return
         self.send_response(204)
@@ -205,7 +279,7 @@ class PublicDashboardHandler(DashboardHandler):
     do_TRACE = reject_method
 
 
-def create_server(host="127.0.0.1", port=8000, *, live=False, state_path=None, token=None,
+def create_server(host="127.0.0.1", port=8000, *, live=False, state_path=None, token=None, stats_password=None,
                   store=None, public=False, runtime_config=None, monitor_only=False,
                   analytics=None, analytics_path=None, analytics_background=True):
     config = json.loads((ROOT / "web" / "config.json").read_text(encoding="utf-8"))
@@ -229,6 +303,7 @@ def create_server(host="127.0.0.1", port=8000, *, live=False, state_path=None, t
             logging.getLogger(__name__).exception("Visitor analytics is unavailable; elevator service will continue")
     handler = partial(handler_class, store=store, config=config,
                       analytics=analytics,
+                      stats_access=StatsAccess(stats_password if stats_password is not None else os.getenv("STATS_PASSWORD")),
                       token=token if token is not None else os.getenv("INGEST_TOKEN", ""),
                       allowed_origin=os.getenv("ALLOWED_ORIGIN", ""))
     try:

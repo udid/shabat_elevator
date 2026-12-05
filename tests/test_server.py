@@ -208,11 +208,13 @@ class PublicServerTests(unittest.TestCase):
         for path in ("/api/state", "/api/health", "/api/analytics"):
             with self.subTest(path=path):
                 status, headers, body = self.request(self.public, path, method="OPTIONS",
-                                                     headers={"Origin": self.origin})
+                                                     headers={"Origin": self.origin,
+                                                              "Access-Control-Request-Headers": "Authorization"})
                 self.assertEqual(status, 204)
                 self.assertEqual(headers["Access-Control-Allow-Methods"], "GET, OPTIONS")
                 self.assertEqual(headers["Access-Control-Allow-Origin"], self.origin)
-                self.assertIsNone(headers["Access-Control-Allow-Headers"])
+                expected = "Authorization" if path == "/api/analytics" else None
+                self.assertEqual(headers["Access-Control-Allow-Headers"], expected)
                 self.assertEqual(body, b"")
         for path in ("/config.json", "/api/observations", "/api/heartbeat"):
             with self.subTest(path=path):
@@ -353,9 +355,13 @@ class ServerLifecycleTests(unittest.TestCase):
 
 
 class AnalyticsServerTests(unittest.TestCase):
+    password = "test-only-stats-access"
+    ingest_token = "test-only-device-access"
+
     def setUp(self):
         self.analytics = VisitorAnalytics()
-        self.server = create_server(port=0, analytics=self.analytics)
+        self.server = create_server(port=0, analytics=self.analytics,
+                                    stats_password=self.password, token=self.ingest_token)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.base = f"http://127.0.0.1:{self.server.server_port}"
@@ -366,19 +372,70 @@ class AnalyticsServerTests(unittest.TestCase):
         self.server.server_close()
         self.analytics.close()
 
+    def read_stats(self, query=""):
+        return urlopen(Request(self.base + "/api/analytics" + query,
+                               headers={"Authorization": "Bearer " + self.password}))
+
+    def test_stats_password_is_separate_from_the_ingestion_token(self):
+        for authorization in (None, "Bearer incorrect", "Bearer " + self.ingest_token):
+            with self.subTest(authorization=authorization):
+                headers = {"Authorization": authorization} if authorization else {}
+                with self.assertRaises(HTTPError) as caught:
+                    urlopen(Request(self.base + "/api/analytics?start=invalid", headers=headers))
+                self.assertEqual(caught.exception.code, 401)
+                self.assertIsNone(caught.exception.headers.get("X-Stats-Authenticated"))
+                self.assertNotIn("hours", json.load(caught.exception))
+        with urlopen(self.base + "/config.json") as response:
+            body = response.read().decode()
+            self.assertNotIn(self.password, body)
+            self.assertNotIn(self.ingest_token, body)
+        with self.assertRaises(HTTPError) as caught:
+            urlopen(Request(self.base + "/api/heartbeat", data=b"{}",
+                            headers={"Authorization": "Bearer " + self.password}))
+        self.assertEqual(caught.exception.code, 401)
+
+    def test_repeated_incorrect_passwords_throttle_only_analytics(self):
+        for _ in range(5):
+            with self.assertRaises(HTTPError) as caught:
+                urlopen(Request(self.base + "/api/analytics", headers={"Authorization": "Bearer wrong"}))
+            self.assertEqual(caught.exception.code, 401)
+        with self.assertRaises(HTTPError) as caught:
+            self.read_stats()
+        self.assertEqual(caught.exception.code, 429)
+        self.assertGreater(int(caught.exception.headers["Retry-After"]), 0)
+        with urlopen(self.base + "/api/state") as response:
+            self.assertEqual(response.status, 200)
+
+    def test_unconfigured_stats_fail_closed_with_a_working_collector(self):
+        server = create_server(port=0, analytics=self.analytics, stats_password="")
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with self.assertRaises(HTTPError) as caught:
+                urlopen(Request(f"http://127.0.0.1:{server.server_port}/api/analytics",
+                                headers={"Authorization": "Bearer " + self.password}))
+            self.assertEqual(caught.exception.code, 503)
+            self.assertNotIn("hours", json.load(caught.exception))
+            self.assertTrue(self.analytics.snapshot()["available"])
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+
     def test_presence_is_optional_and_statistics_read_does_not_register_a_visit(self):
         with urlopen(self.base + "/api/state") as response:
             self.assertEqual(response.status, 200)
-        with urlopen(self.base + "/api/analytics") as response:
+        with self.read_stats() as response:
             initial = json.load(response)
             self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.assertEqual(response.headers["X-Stats-Authenticated"], "1")
         self.assertEqual(initial["activeNow"], 0)
         visitor = "a" * 32
         for query in (f"visitor={visitor}", f"visitor={visitor}", "visitor=bad",
                       f"visitor={'b' * 32}&visitor={'c' * 32}"):
             with urlopen(self.base + "/api/state?" + query) as response:
                 self.assertEqual(response.status, 200)
-        with urlopen(self.base + "/api/analytics") as response:
+        with self.read_stats() as response:
             result = json.load(response)
         self.assertEqual(result["activeNow"], 1)
         self.assertEqual(result["hours"][-1]["uniqueVisitors"], 1)
@@ -387,7 +444,7 @@ class AnalyticsServerTests(unittest.TestCase):
         for query in ("start=bad&end=bad", "start=2026-10-24", "unknown=1", "start=&end=",
                       "start=2026-10-24&start=2026-10-24", "a=1&b=2&c=3"):
             with self.subTest(query=query), self.assertRaises(HTTPError) as caught:
-                urlopen(self.base + "/api/analytics?" + query)
+                self.read_stats("?" + query)
             self.assertEqual(caught.exception.code, 400)
 
     def test_floor_query_supports_basement_zero_and_clearing_but_rejects_invalid_values(self):
@@ -414,7 +471,7 @@ class AnalyticsServerTests(unittest.TestCase):
                 self.assertEqual(response.status, 200)
                 self.assertIn("mode", json.load(response))
             with self.assertRaises(HTTPError) as caught:
-                urlopen(self.base + "/api/analytics")
+                self.read_stats()
             self.assertEqual(caught.exception.code, 503)
             self.assertFalse(json.load(caught.exception)["available"])
 
@@ -425,24 +482,35 @@ class AnalyticsServerTests(unittest.TestCase):
                 self.assertEqual(response.status, 200)
                 self.assertIn("mode", json.load(response))
             with self.assertRaises(HTTPError) as caught:
-                urlopen(self.base + "/api/analytics")
+                self.read_stats()
             self.assertEqual(caught.exception.code, 503)
             self.assertFalse(json.load(caught.exception)["available"])
-        with urlopen(self.base + "/api/analytics") as response:
+        with self.read_stats() as response:
             self.assertTrue(json.load(response)["available"])
 
     def test_shared_public_stats_instance_and_local_read_only_preflight(self):
-        public = create_server(port=0, public=True, store=self.server.store, analytics=self.analytics)
+        with patch.dict(os.environ, {"STATS_PASSWORD": self.password, "ALLOWED_ORIGIN": PublicServerTests.origin}):
+            public = create_server(port=0, public=True, store=self.server.store, analytics=self.analytics)
         thread = threading.Thread(target=public.serve_forever, daemon=True)
         thread.start()
         try:
-            with urlopen(f"http://127.0.0.1:{public.server_port}/api/state?visitor=" + "a" * 32):
+            public_base = f"http://127.0.0.1:{public.server_port}"
+            with urlopen(public_base + "/api/state?visitor=" + "a" * 32):
                 pass
-            with urlopen(self.base + "/api/analytics") as response:
+            with self.read_stats() as response:
+                self.assertEqual(json.load(response)["activeNow"], 1)
+            with self.assertRaises(HTTPError) as caught:
+                urlopen(public_base + "/api/analytics")
+            self.assertEqual(caught.exception.code, 401)
+            headers = {"Origin": PublicServerTests.origin, "Authorization": "Bearer " + self.password}
+            with urlopen(Request(public_base + "/api/analytics", headers=headers)) as response:
+                self.assertEqual(response.headers["X-Stats-Authenticated"], "1")
+                self.assertIn("X-Stats-Authenticated", response.headers["Access-Control-Expose-Headers"])
+                self.assertEqual(response.headers["Access-Control-Allow-Origin"], PublicServerTests.origin)
                 self.assertEqual(json.load(response)["activeNow"], 1)
             with urlopen(Request(self.base + "/api/analytics", method="OPTIONS")) as response:
                 self.assertEqual(response.headers["Access-Control-Allow-Methods"], "GET, OPTIONS")
-                self.assertIsNone(response.headers.get("Access-Control-Allow-Headers"))
+                self.assertEqual(response.headers["Access-Control-Allow-Headers"], "Authorization")
         finally:
             public.shutdown()
             thread.join()

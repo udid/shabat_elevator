@@ -15,6 +15,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 from urllib.parse import parse_qs, urlsplit
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from playwright.sync_api import expect, sync_playwright
@@ -25,6 +26,19 @@ ROOT = Path(__file__).resolve().parents[1]
 ARTIFACTS = ROOT / ".artifacts"
 CHROME = os.getenv("BROWSER_PATH", r"C:\Program Files\Google\Chrome\Application\chrome.exe")
 NOW = datetime(2026, 10, 25, 12, 30, tzinfo=timezone.utc)
+TEST_PASSWORD = "8254"
+
+
+def submit_password(page, password=TEST_PASSWORD):
+    page.locator("#stats-password").fill(password)
+    page.locator('#stats-login button[type="submit"]').click()
+
+
+def analytics_reply(route, data, status=200):
+    if route.request.header_value("authorization") != f"Bearer {TEST_PASSWORD}":
+        route.fulfill(status=401, json={"error": "Unauthorized"})
+        return
+    route.fulfill(status=status, json=data, headers={"X-Stats-Authenticated": "1"})
 
 
 def shabbat_fixture(url):
@@ -56,13 +70,27 @@ def fixture(count=24):
         missing = index in (0, count // 2)
         partial = index in (3, count - 1)
         zero = index == 1
+        coverage = 0 if missing else 1800 if partial else 3600
+        # Historical floor durations can supply an average before floor
+        # visitor and peak counts were collected.
+        counts_available = index >= 3 or zero
+        floor_values = {
+            "-1": {"uniqueVisitors": 1 if counts_available else None,
+                   "peakConcurrent": 1 if counts_available else None, "averageConcurrent": .25},
+            "7": {"uniqueVisitors": 4 if counts_available else None,
+                  "peakConcurrent": 3 if counts_available else None, "averageConcurrent": 1.25},
+        }
         hours.append({
             "start": start.isoformat(), "end": (start + timedelta(hours=1)).isoformat(),
             "uniqueVisitors": None if missing else 0 if zero else 7 + index % 4,
             "peakConcurrent": None if missing else 0 if zero else 3 + index % 3,
             "averageConcurrent": None if missing else 0 if zero else 1.5 + index % 3 * .3,
-            "coverageSeconds": 0 if missing else 1800 if partial else 3600,
+            "coverageSeconds": coverage,
             "partial": missing or partial, "limited": index == 4,
+            "floorMetrics": None if missing else {
+                "coverageSeconds": coverage, "countsAvailable": counts_available, "partial": partial or index == 4,
+                "values": {} if zero else floor_values,
+            },
         })
     return {
         "available": True, "generatedAt": NOW.isoformat(), "timezone": "Asia/Jerusalem",
@@ -231,6 +259,71 @@ def main():
             context.close()
             print("PASS: unavailable browser storage preserves elevator operation")
 
+            context = prepare()
+            login_mode = {"response": "protected"}
+            analytics_calls = []
+            calendar_calls = []
+
+            def login_response(route):
+                analytics_calls.append(route.request)
+                if login_mode["response"] == "legacy":
+                    route.fulfill(json=fixture())
+                elif login_mode["response"] == "revoked":
+                    route.fulfill(status=401, json={"error": "Unauthorized"})
+                else:
+                    analytics_reply(route, fixture())
+
+            context.route("**/api/analytics*", login_response)
+            page = context.new_page()
+            page.on("request", lambda request: calendar_calls.append(request.url)
+                    if urlsplit(request.url).hostname == "www.hebcal.com" else None)
+            page.clock.install(time=NOW)
+            page.goto(base + "/stats.html", wait_until="networkidle")
+            login = page.locator("#stats-login")
+            dashboard = page.locator("#stats-dashboard")
+            rendered_data = page.locator("#hours-table time, #floor-list li, .chart-selected")
+            expect(dashboard).to_be_hidden()
+            expect(login).to_be_visible()
+            expect(page.locator("#stats-password")).to_have_attribute("type", "password")
+            login.locator('button[type="submit"]').click()
+            page.clock.run_for(31_000)
+            assert not analytics_calls and not calendar_calls
+            with page.expect_response("**/api/analytics*") as denied:
+                submit_password(page, "9999")
+            assert denied.value.status == 401
+            expect(page.locator("#login-status")).to_have_text(re.compile(r"\S"))
+            expect(dashboard).to_be_hidden()
+            expect(rendered_data).to_have_count(0)
+            login_mode["response"] = "legacy"
+            with page.expect_response("**/api/analytics*"):
+                submit_password(page)
+            expect(dashboard).to_be_hidden()
+            expect(login).to_be_visible()
+            expect(rendered_data).to_have_count(0)
+            assert not calendar_calls
+            login_mode["response"] = "protected"
+            submit_password(page)
+            expect(dashboard).to_be_visible()
+            expect(page.locator("#hours-table time")).to_have_count(24)
+            page.locator("#stats-logout").click()
+            expect(dashboard).to_be_hidden()
+            expect(login).to_be_visible()
+            expect(rendered_data).to_have_count(0)
+            attempts = len(analytics_calls)
+            page.clock.run_for(31_000)
+            assert len(analytics_calls) == attempts
+            submit_password(page)
+            expect(dashboard).to_be_visible()
+            login_mode["response"] = "revoked"
+            page.locator("#refresh-button").click()
+            expect(login).to_be_visible()
+            expect(dashboard).to_be_hidden()
+            expect(rendered_data).to_have_count(0)
+            assert all(urlsplit(request.url).query == "" for request in analytics_calls)
+            assert all(request.header_value("authorization") for request in analytics_calls)
+            context.close()
+            print("PASS: locked start, rejected passwords, legacy API, logout and revoked access")
+
             for width, height in ((1366, 900), (390, 844), (320, 640)):
                 context = prepare(width, height, touch=width < 700)
                 requests = []
@@ -240,22 +333,29 @@ def main():
                 def analytics_response(route):
                     requests.append(route.request.url)
                     if mode["fail"]:
-                        route.fulfill(status=503, json={"available": False})
+                        analytics_reply(route, {"available": False}, status=503)
                     else:
                         data = fixture(mode["count"])
                         if mode["floor"] == "unsupported":
                             del data["floorUsage"]
+                            for hour in data["hours"]:
+                                del hour["floorMetrics"]
                         elif mode["floor"] == "unavailable":
                             data["floorUsage"]["available"] = False
                             for floor in data["floorUsage"]["floors"]:
                                 floor["usageSeconds"] = None
-                        route.fulfill(json=data)
+                            for hour in data["hours"]:
+                                hour["floorMetrics"] = None
+                        analytics_reply(route, data)
 
                 context.route("**/api/analytics*", analytics_response)
                 context.route("**/api/state*", lambda route: (unexpected_presence.append(route.request.url), route.fulfill(json=live)))
                 page = context.new_page()
                 page.clock.install(time=NOW)
                 page.goto(base + "/stats.html", wait_until="networkidle")
+                expect(page.locator("#stats-dashboard")).to_be_hidden()
+                assert not requests
+                submit_password(page)
                 expect(page.locator("#active-now")).to_have_text("4")
                 expect(page.locator("#hours-table tr")).to_have_count(24)
                 assert page.locator('meta[name="robots"]').get_attribute("content") == "noindex,nofollow"
@@ -269,9 +369,23 @@ def main():
                 expect(floor_seven.locator(".floor-active")).to_have_text("2 כעת")
                 expect(page.locator('.floor-row[data-floor="unselected"] .floor-active')).to_have_text("1 כעת")
                 expect(page.locator('.floor-row[data-floor="-1"]')).to_be_visible()
-                floor_history = floor_seven.locator(".floor-time").inner_text()
+                expect(page.locator("#floor-title")).to_have_text("פעילים כרגע לפי קומה")
+                expect(page.locator("#floor-list .floor-time, #floor-list .floor-track")).to_have_count(0)
 
                 chart = page.locator("#chart-scroll")
+                metric = page.locator("#metric-select")
+                expect(metric).to_have_value("averageConcurrent")
+                legend = page.locator('#floor-legend button[data-floor]:not([data-floor="all"])')
+                assert sorted(map(int, legend.evaluate_all("items => items.map(item => item.dataset.floor)"))) == list(range(-1, 13))
+                lines = page.locator('#hour-chart g[data-floor] .chart-line.complete')
+                assert lines.count() == 14
+                colors = lines.evaluate_all("paths => paths.map(path => getComputedStyle(path).stroke)")
+                assert len(set(colors)) == 14
+                page.locator('#floor-legend [data-floor="7"]').click()
+                expect(page.locator('g.chart-series:visible')).to_have_count(1)
+                expect(page.locator('g.chart-series[data-floor="7"]')).to_be_visible()
+                page.locator('#floor-legend [data-floor="all"]').click()
+                expect(page.locator('g.chart-series:visible')).to_have_count(14)
                 chart.focus()
                 chart.press("Home")
                 expect(page.locator("#chart-detail")).to_contain_text("אין נתונים")
@@ -282,16 +396,27 @@ def main():
                 chart.press("ArrowRight")
                 expect(page.locator("#chart-detail")).not_to_contain_text("אין נתונים")
                 expect(page.locator("#chart-detail")).to_contain_text("0")
-                expect(page.locator(".chart-selected")).to_have_attribute("data-index", "1")
+                expect(page.locator('.chart-selected[data-index="1"]')).to_have_count(14)
                 expect(page.locator("#chart-detail")).to_contain_text("שבת")
                 chart.press("ArrowRight")
                 expect(page.locator("#chart-detail")).to_contain_text("שבת")
                 expect(page.locator("#chart-detail")).to_contain_text("18:11")
+                expect(page.locator('#chart-detail [data-floor="7"]')).to_contain_text("1.25")
+                expect(page.locator('#chart-detail [data-floor="-1"]')).to_contain_text("0.25")
+                metric.select_option("uniqueVisitors")
+                expect(page.locator(".chart-selected")).to_have_count(0)
+                expect(page.locator("#chart-detail")).to_contain_text("אין נתונים")
+                chart.press("ArrowRight")
+                expect(page.locator('#chart-detail [data-floor="7"]')).to_contain_text("4")
+                metric.select_option("peakConcurrent")
+                expect(page.locator('#chart-detail [data-floor="7"]')).to_contain_text("3")
+                metric.select_option("averageConcurrent")
+                chart.press("ArrowLeft")
                 chart.press("ArrowLeft")
                 expect(page.locator('.chart-point[data-index="12"]')).to_have_count(0)
-                expect(page.locator('.chart-point[data-index="3"]')).to_have_class(re.compile(r"\bpartial\b"))
+                expect(page.locator('g[data-floor="7"] .chart-point[data-index="3"]')).to_have_class(re.compile(r"\bpartial\b"))
                 assert page.evaluate(r"""() => {
-                    const point = (index) => document.querySelector(`.chart-point[data-index="${index}"]`);
+                    const point = (index) => document.querySelector(`g[data-floor="7"] .chart-point[data-index="${index}"]`);
                     const gap = (+point(11).getAttribute('cx') + +point(13).getAttribute('cx')) / 2;
                     const baseline = Math.max(...Array.from(document.querySelectorAll('.chart-grid'), line => +line.getAttribute('y1')));
                     if (+point(1).getAttribute('cy') !== baseline) return false;
@@ -315,8 +440,7 @@ def main():
                     expect(page.locator("#chart-detail")).not_to_contain_text("שעה נוכחית")
                 page.screenshot(path=str(ARTIFACTS / f"analytics-{width}.png"), full_page=True)
 
-                page.locator("#metric-select").select_option("averageConcurrent")
-                expect(page.locator("#chart-title")).to_have_text("ממוצע פעילים במקביל")
+                expect(page.locator("#chart-title")).to_contain_text("ממוצע")
                 mode["count"] = 168
                 page.locator('[data-range="week"]').click()
                 page.wait_for_function("document.getElementById('active-now').textContent === '4'")
@@ -354,16 +478,17 @@ def main():
                 expect(page.locator("#status-text")).to_contain_text("אין חיבור")
                 expect(page.locator("#hours-table tr")).to_have_count(2160)
                 expect(floor_seven.locator(".floor-active")).to_have_text("— כעת")
-                expect(floor_seven.locator(".floor-time")).to_have_text(floor_history)
                 assert not unexpected_presence
                 mode.update(fail=False, count=24, floor="unsupported")
                 page.locator("#refresh-button").click()
                 expect(page.locator("#floor-list .floor-row")).to_have_count(0)
                 expect(page.locator("#floor-summary")).to_contain_text("לאחר הפעלת איסוף הקומות")
+                expect(page.locator(".chart-line")).to_have_count(0)
+                expect(page.locator(".chart-selected")).to_have_count(0)
                 mode["floor"] = "unavailable"
                 page.locator("#refresh-button").click()
-                expect(page.locator("#floor-summary")).to_contain_text("אין נתוני קומות בטווח שנבחר")
-                expect(page.locator("#floor-list .floor-row")).to_have_count(0)
+                expect(floor_seven.locator(".floor-active")).to_have_text("2 כעת")
+                expect(page.locator(".chart-line")).to_have_count(0)
                 context.close()
                 print(f"PASS: stats {width}px, 24/168/2160 hours without chart scrolling, exact/clipped Sabbath bands, resize/touch/keyboard, floor use, DST and stale data")
 
@@ -378,10 +503,11 @@ def main():
                     route.fulfill(json=shabbat_fixture(route.request.url))
 
             context.route("https://www.hebcal.com/hebcal*", calendar_response)
-            context.route("**/api/analytics*", lambda route: route.fulfill(json=fixture()))
+            context.route("**/api/analytics*", lambda route: analytics_reply(route, fixture()))
             page = context.new_page()
             page.clock.install(time=NOW)
             page.goto(base + "/stats.html", wait_until="networkidle")
+            submit_password(page)
             expect(page.locator("#active-now")).to_have_text("4")
             expect(page.locator("#hours-table tr")).to_have_count(24)
             expect(page.locator(".chart-shabbat")).to_have_count(0)
@@ -406,11 +532,12 @@ def main():
                     route.fulfill(json=shabbat_fixture(route.request.url))
 
             context.route("https://www.hebcal.com/hebcal*", delayed_calendar_response)
-            context.route("**/api/analytics*", lambda route: route.fulfill(json=fixture(race_mode["count"])))
+            context.route("**/api/analytics*", lambda route: analytics_reply(route, fixture(race_mode["count"])))
             page = context.new_page()
             page.clock.install(time=NOW)
+            page.goto(base + "/stats.html", wait_until="networkidle")
             with page.expect_request("https://www.hebcal.com/hebcal*"):
-                page.goto(base + "/stats.html", wait_until="domcontentloaded")
+                submit_password(page)
             expect(page.locator("#active-now")).to_have_text("4")
             assert len(delayed_calendar) == 1
             race_mode["count"] = 2160
@@ -433,7 +560,7 @@ def main():
                 now = [NOW]
                 analytics = VisitorAnalytics(Path(directory) / "analytics.sqlite3", clock=lambda: now[0],
                                              monotonic_clock=lambda: now[0].timestamp())
-                actual_server = create_server(port=0, live=True, analytics=analytics)
+                actual_server = create_server(port=0, live=True, analytics=analytics, stats_password=TEST_PASSWORD)
                 actual_thread = Thread(target=actual_server.serve_forever, daemon=True)
                 actual_thread.start()
                 context = prepare()
@@ -450,8 +577,10 @@ def main():
                     stats_page = context.new_page()
                     stats_page.clock.install(time=NOW)
                     stats_page.goto(actual_base + "/stats.html", wait_until="networkidle")
+                    submit_password(stats_page)
                     expect(stats_page.locator("#active-now")).to_have_text("1")
                     expect(stats_page.locator('.floor-row[data-floor="7"] .floor-active')).to_have_text("1 כעת")
+                    expect(stats_page.locator('#chart-detail [data-floor="7"]')).to_contain_text("1")
                     floor = next(item for item in analytics.snapshot()["floorUsage"]["floors"] if item["floor"] == 7)
                     assert floor["usageSeconds"] == 30 and floor["activeNow"] == 1
                     assert analytics.snapshot()["hours"][-1]["uniqueVisitors"] == 1
@@ -466,7 +595,30 @@ def main():
                     hour = analytics.snapshot()["hours"][-1]
                     assert hour["uniqueVisitors"] == 1 and hour["peakConcurrent"] == 1
                     assert hour["averageConcurrent"] == .75
+                    expect(stats_page.locator('#chart-detail [data-floor="7"]')).to_contain_text("0.75")
                     print("PASS: real frontend/server/SQLite integration, stats visits excluded, TTL expiration and weighted history")
+
+                    # Production uses separate website and public API origins.
+                    with patch.dict(os.environ, ALLOWED_ORIGIN=base):
+                        public_server = create_server(port=0, public=True, analytics=analytics, stats_password=TEST_PASSWORD)
+                    public_thread = Thread(target=public_server.serve_forever, daemon=True)
+                    public_thread.start()
+                    try:
+                        api_base = f"http://127.0.0.1:{public_server.server_port}"
+                        context.route("**/config.json", lambda route: route.fulfill(json={**config, "liveApiUrl": api_base}))
+                        other_page = context.new_page()
+                        other_page.goto(base + "/stats.html", wait_until="networkidle")
+                        expect(other_page.locator("#stats-dashboard")).to_be_hidden()
+                        with other_page.expect_response(f"{api_base}/api/analytics") as response:
+                            submit_password(other_page)
+                        assert response.value.status == 200
+                        expect(other_page.locator("#stats-dashboard")).to_be_visible()
+                        expect(other_page.locator('#chart-detail [data-floor="7"]')).to_contain_text("0.75")
+                    finally:
+                        public_server.shutdown()
+                        public_server.server_close()
+                        public_thread.join()
+                    print("PASS: static site unlocks through the separate public API origin")
                 finally:
                     context.close()
                     actual_server.shutdown()

@@ -1,6 +1,6 @@
 import { createHourlyChart } from './stats-chart.js';
 import { fetchShabbatSpans } from './stats-shabbat.js';
-import { localDate, shiftDate, validRange, formatMetric, formatDateTime, hourParts, coverageDetails } from './stats-model.js';
+import { localDate, shiftDate, validRange, formatMetric, formatDateTime, hourParts, coverageDetails, floorMetricValue } from './stats-model.js';
 
 const $ = (id) => document.getElementById(id);
 const METRICS = {
@@ -8,8 +8,15 @@ const METRICS = {
   peakConcurrent: 'שיא פעילים במקביל',
   averageConcurrent: 'ממוצע פעילים במקביל',
 };
-const state = { config: null, data: null, preset: '24h', range: null, metric: 'uniqueVisitors', request: 0, controller: null, receivedAt: 0, shabbat: null };
+const FLOOR_COLORS = [
+  '#86c9f4', '#e5b76f', '#6cd2a1', '#f08c95', '#b4a0fa', '#e4dc82', '#5dc7ca',
+  '#e897c0', '#a8cf78', '#829ffa', '#ef9b73', '#7adaca', '#d5a1f4', '#c9cddd',
+];
+const state = { config: null, data: null, preset: '24h', range: null, metric: 'averageConcurrent', floors: [], selectedFloor: null, request: 0, controller: null, receivedAt: 0, shabbat: null };
 const hourlyChart = createHourlyChart($('chart-scroll'), $('hour-chart'), $('chart-detail'));
+const login = $('stats-login');
+const dashboard = $('stats-dashboard');
+let statsPassword = '';
 
 function text(id, value) { $(id).textContent = String(value); }
 function connection(kind, message) {
@@ -19,7 +26,7 @@ function connection(kind, message) {
 function invalidateCurrent(message, kind = 'error') {
   text('active-now', '—');
   document.querySelectorAll('.floor-active').forEach((element) => { element.textContent = '— כעת'; });
-  text('floor-current-note', 'אין נתון עדכני על פעילים לפי קומה.');
+  text('floor-summary', 'אין נתון עדכני על פעילים לפי קומה.');
   connection(kind, message);
 }
 function showRangeError(message) {
@@ -66,65 +73,74 @@ function refreshShabbat(force = false) {
     renderChart();
   });
 }
+function floorLabel(floor) {
+  if (floor === null) return 'ללא בחירה';
+  return floor === 0 ? '0 · כניסה' : `קומה ⁦${floor}⁩`;
+}
+
+function setupFloorLegend(floors) {
+  state.floors = [...new Set(floors)].filter(Number.isInteger).sort((a, b) => a - b).map((floor, index) => ({
+    floor, label: floorLabel(floor), color: FLOOR_COLORS[index % FLOOR_COLORS.length],
+  }));
+  const legend = $('floor-legend');
+  for (const { floor, label, color } of [{ floor: null, label: 'כל הקומות' }, ...state.floors]) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'floor-key';
+    button.dataset.floor = floor ?? 'all';
+    button.setAttribute('aria-pressed', String(floor === null));
+    if (color) {
+      button.style.setProperty('--floor-color', color);
+      const sample = document.createElement('i');
+      sample.setAttribute('aria-hidden', 'true');
+      button.append(sample);
+    }
+    button.append(label);
+    button.addEventListener('click', () => {
+      state.selectedFloor = floor;
+      for (const key of legend.children) key.setAttribute('aria-pressed', String(key === button));
+      if (state.data) renderChart();
+    });
+    legend.append(button);
+  }
+}
+
 function renderChart() {
   const hours = state.data?.hours || [];
   const spans = state.shabbat?.key === chartRange().key ? state.shabbat.spans : [];
-  hourlyChart.render(state.data, state.metric, METRICS[state.metric], spans);
-  const measured = hours.filter((hour) => coverageDetails(hour, state.data.generatedAt).kind !== 'missing').length;
-  text('chart-summary', measured ? `${formatMetric(measured)} מתוך ${formatMetric(hours.length)} שעות עם מדידה. ${state.metric === 'averageConcurrent' ? 'הממוצע מתייחס לזמן שנמדד בלבד.' : 'כל הטווח מוצג בגרף, ללא גלילה.'}` : 'אין עדיין נתונים לטווח שנבחר. שעות ללא מדידה אינן נספרות כאפס.');
-}
-
-function formatUsage(seconds) {
-  if (typeof seconds !== 'number' || !Number.isFinite(seconds)) return '—';
-  if (seconds === 0) return '0 דק׳';
-  if (seconds < 60) return 'פחות מדקה';
-  if (seconds < 3600) return `${formatMetric(Math.floor(seconds / 60))} דק׳`;
-  const hours = Math.round(seconds / 360) / 10;
-  return hours === 1 ? 'שעה' : `${formatMetric(hours)} שעות`;
+  const series = state.floors.filter(({ floor }) => state.selectedFloor === null || state.selectedFloor === floor)
+    .map((entry) => ({ ...entry, values: hours.map((hour) => floorMetricValue(hour, entry.floor, state.metric)) }));
+  hourlyChart.render(state.data, state.metric, METRICS[state.metric], spans, series);
+  const measured = series[0]?.values.filter(Number.isFinite).length ?? 0;
+  let summary = measured ? `${formatMetric(measured)} מתוך ${formatMetric(hours.length)} שעות עם מדידה לפי קומה.` : 'אין נתונים לפי קומה למדד הזה בטווח שנבחר.';
+  if (!measured && state.metric !== 'averageConcurrent' && hours.some((hour) => hour.floorMetrics?.coverageSeconds > 0)) {
+    summary += ' אפשר לבחור בממוצע הפעילים כדי לראות את המדידות שנשמרו.';
+  }
+  text('chart-summary', summary);
 }
 
 function renderFloors() {
   const usage = state.data?.floorUsage;
   const list = $('floor-list');
   list.replaceChildren();
-  text('floor-current-note', '');
   if (!usage || !Array.isArray(usage.floors)) {
     text('floor-summary', 'נתוני הקומות יופיעו לאחר הפעלת איסוף הקומות בשרת.');
     return;
   }
-  const started = Number.isFinite(Date.parse(usage.collectionStartedAt)) ? formatDateTime(usage.collectionStartedAt) : '';
-  if (!usage.available) {
-    text('floor-summary', `אין נתוני קומות בטווח שנבחר.${started ? ` האיסוף החל ב־${started}.` : ''}`);
-    return;
-  }
-  const notes = [`זמן שימוש משוער, לפי דיווחי הדפדפנים.${started ? ` נאסף מ־${started}.` : ''}`];
-  if (usage.partial) notes.push('הטווח כולל מדידה חלקית.');
-  if (usage.unreportedUsageSeconds > 0) notes.push(`${formatUsage(usage.unreportedUsageSeconds)} ללא דיווח קומה (למשל, גרסה ישנה של האתר).`);
-  if (usage.unreportedActiveNow > 0) text('floor-current-note', `${formatMetric(usage.unreportedActiveNow)} פעילים כרגע ללא דיווח קומה.`);
-  text('floor-summary', notes.join(' '));
+  text('floor-summary', usage.unreportedActiveNow > 0
+    ? `פעילים ללא דיווח קומה: ${formatMetric(usage.unreportedActiveNow)}` : '');
   const floors = [...usage.floors].sort((a, b) => a.floor === null ? 1 : b.floor === null ? -1 : a.floor - b.floor);
-  const maximum = Math.max(1, ...floors.map((floor) => floor.usageSeconds || 0));
   for (const floor of floors) {
     const row = document.createElement('li');
     row.className = 'floor-row';
     row.dataset.floor = floor.floor === null ? 'unselected' : String(floor.floor);
     const label = document.createElement('span');
     label.className = 'floor-label';
-    label.textContent = floor.floor === null ? 'ללא בחירה' : floor.floor === 0 ? '0 · כניסה' : `קומה ⁦${floor.floor}⁩`;
-    const track = document.createElement('span');
-    track.className = 'floor-track';
-    track.setAttribute('aria-hidden', 'true');
-    const fill = document.createElement('span');
-    fill.className = 'floor-fill';
-    fill.style.width = `${Math.max(0, floor.usageSeconds || 0) / maximum * 100}%`;
-    track.append(fill);
-    const time = document.createElement('span');
-    time.className = 'floor-time';
-    time.textContent = formatUsage(floor.usageSeconds);
+    label.textContent = floorLabel(floor.floor);
     const active = document.createElement('span');
     active.className = 'floor-active';
     active.textContent = `${formatMetric(floor.activeNow)} כעת`;
-    row.append(label, track, time, active);
+    row.append(label, active);
     list.append(row);
   }
 }
@@ -192,8 +208,32 @@ function renderData(force = false) {
   else if (navigator.onLine === false) invalidateCurrent('אין חיבור · ההיסטוריה מוצגת מהעדכון האחרון');
 }
 
-async function refresh(force = false) {
-  if (!state.config || document.visibilityState !== 'visible') return;
+function lockStats(message = '') {
+  statsPassword = '';
+  state.request += 1;
+  state.controller?.abort();
+  state.controller = null;
+  state.data = null;
+  state.receivedAt = 0;
+  state.shabbat = null;
+  dashboard.hidden = true;
+  login.hidden = false;
+  login.reset();
+  login.querySelector('button').disabled = false;
+  hourlyChart.clear();
+  $('floor-list').replaceChildren();
+  $('hours-table').replaceChildren();
+  for (const id of ['last-refresh', 'collection-start']) {
+    $(id).removeAttribute('datetime');
+    text(id, '—');
+  }
+  text('active-now', '—');
+  for (const id of ['floor-summary', 'chart-summary', 'shabbat-status']) text(id, '');
+  text('login-status', message);
+}
+
+async function refresh(force = false, password = statsPassword) {
+  if (!password || document.visibilityState !== 'visible') return;
   if (state.controller && !force) return;
   const today = localDate();
   for (const id of ['start-date', 'end-date']) {
@@ -211,21 +251,63 @@ async function refresh(force = false) {
   const request = ++state.request;
   const timeout = setTimeout(() => controller.abort(), 10_000);
   $('refresh-button').disabled = true;
+  if (!login.hidden) {
+    login.querySelector('button').disabled = true;
+    text('login-status', 'בודק את הסיסמה…');
+  }
   if (!state.data) connection('loading', 'טוען נתונים…');
   try {
+    if (!state.config) {
+      const configResponse = await fetch('./config.json', { cache: 'no-store', signal: controller.signal });
+      if (!configResponse.ok) throw new Error('Configuration unavailable');
+      const config = await configResponse.json();
+      if (request !== state.request) return;
+      setupFloorLegend(config.floors || []);
+      text('building-name', config.buildingName ? `· ${config.buildingName}` : '');
+      state.config = config;
+    }
     const base = (state.config.liveApiUrl || '').replace(/\/$/, '');
     const query = state.range ? `?${new URLSearchParams(state.range)}` : '';
-    const response = await fetch(`${base}/api/analytics${query}`, { cache: 'no-store', credentials: 'omit', signal: controller.signal });
+    const response = await fetch(`${base}/api/analytics${query}`, {
+      headers: { Authorization: `Bearer ${password}` }, cache: 'no-store', credentials: 'omit',
+      redirect: 'error', signal: controller.signal,
+    });
+    if (request !== state.request) return;
+    if (response.status === 401 || response.status === 403) {
+      lockStats(statsPassword ? 'יש להיכנס מחדש כדי להציג את הנתונים.' : 'הסיסמה שגויה. נסו שוב.');
+      $('stats-password').focus();
+      return;
+    }
+    if (response.status === 429) {
+      const seconds = Number(response.headers.get('Retry-After'));
+      lockStats(seconds > 0 ? `בוצעו ניסיונות כניסה רבים. אפשר לנסות שוב בעוד ${Math.ceil(seconds / 60)} דקות.`
+        : 'בוצעו ניסיונות כניסה רבים. נסו שוב בעוד כמה דקות.');
+      return;
+    }
     if (!response.ok) throw new Error('Analytics unavailable');
+    if (response.headers.get('X-Stats-Authenticated') !== '1') {
+      lockStats('אימות הכניסה אינו זמין כרגע.');
+      return;
+    }
     const data = await response.json();
     if (!data.available || !Array.isArray(data.hours) || !Number.isInteger(data.activeNow)
       || !Number.isFinite(Date.parse(data.generatedAt)) || !Number.isFinite(Date.parse(data.collectionStartedAt))) throw new Error('Invalid analytics');
     if (request !== state.request) return;
+    const entering = !login.hidden;
+    statsPassword = password;
+    login.reset();
+    login.hidden = true;
+    dashboard.hidden = false;
     state.data = data;
     state.receivedAt = Date.now();
     renderData(force);
+    if (entering) $('dashboard-title').focus();
   } catch {
     if (request !== state.request) return;
+    if (!login.hidden) {
+      text('login-status', 'לא ניתן להתחבר לשירות הנתונים כרגע. נסו שוב.');
+      return;
+    }
     invalidateCurrent(state.data ? 'אין חיבור · ההיסטוריה מוצגת מהעדכון האחרון' : 'הנתונים אינם זמינים כרגע · נסו לרענן');
     if (!state.data) {
       text('chart-summary', 'ממתינים לחיבור לשירות הנתונים.');
@@ -242,7 +324,11 @@ async function refresh(force = false) {
     }
   } finally {
     clearTimeout(timeout);
-    if (request === state.request) { state.controller = null; $('refresh-button').disabled = false; }
+    if (request === state.request) {
+      state.controller = null;
+      $('refresh-button').disabled = false;
+      login.querySelector('button').disabled = false;
+    }
   }
 }
 
@@ -257,7 +343,6 @@ function selectRange(preset, range) {
   hourlyChart.clear();
   $('floor-list').replaceChildren();
   text('floor-summary', 'טוען נתוני קומות…');
-  text('floor-current-note', '');
   text('chart-summary', 'טוען את הטווח שנבחר…');
   text('shabbat-status', 'טוען את זמני השבת…');
   $('hours-table').replaceChildren();
@@ -265,6 +350,17 @@ function selectRange(preset, range) {
 }
 
 function setupControls() {
+  login.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const password = $('stats-password').value;
+    $('stats-password').value = '';
+    refresh(true, password);
+  });
+  $('stats-logout').addEventListener('click', () => {
+    lockStats();
+    $('stats-password').focus();
+  });
+  window.addEventListener('pagehide', () => lockStats());
   const today = localDate();
   $('start-date').value = localDate(Date.now() - 23 * 3_600_000);
   $('end-date').value = today;
@@ -304,15 +400,4 @@ function setupControls() {
   }, 30_000);
 }
 
-async function init() {
-  setupControls();
-  try {
-    const response = await fetch('./config.json', { cache: 'no-store' });
-    if (!response.ok) throw new Error('Configuration unavailable');
-    state.config = await response.json();
-    text('building-name', state.config.buildingName ? `· ${state.config.buildingName}` : '');
-    await refresh();
-  } catch { invalidateCurrent('טעינת הגדרות האתר נכשלה · רעננו את הדף'); }
-}
-
-init();
+setupControls();

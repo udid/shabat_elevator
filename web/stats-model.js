@@ -54,25 +54,49 @@ export function hourParts(hour) {
 }
 
 export function coverageDetails(hour, generatedAt) {
+  const measured = ['uniqueVisitors', 'peakConcurrent', 'averageConcurrent'].some((metric) => typeof hour[metric] === 'number');
+  return describeCoverage(hour, generatedAt, hour.coverageSeconds, hour.partial, measured);
+}
+
+function floorMetricAvailable(metrics, metric) {
+  return metric === 'averageConcurrent' ? metrics?.coverageSeconds > 0 : metrics?.countsAvailable === true;
+}
+
+export function floorMetricValue(hour, floor, metric) {
+  const metrics = hour.floorMetrics;
+  if (!floorMetricAvailable(metrics, metric)) return null;
+  const entry = metrics.values?.[floor];
+  if (!entry) return 0; // The API omits inactive floors in measured hours.
+  return Number.isFinite(entry[metric]) ? entry[metric] : null;
+}
+
+export function floorCoverageDetails(hour, generatedAt, metric) {
+  const metrics = hour.floorMetrics;
+  const measured = floorMetricAvailable(metrics, metric);
+  const coverage = describeCoverage(hour, generatedAt, measured ? metrics.coverageSeconds : 0, metrics?.partial, measured);
+  if (!measured) coverage.detail = 'המדד לא נאסף לפי קומה בשעה הזו';
+  return coverage;
+}
+
+function describeCoverage(hour, generatedAt, coverageSeconds, partial, hasMeasurement) {
   const start = Date.parse(hour.start);
   const end = Date.parse(hour.end);
   const now = Date.parse(generatedAt);
   const current = start <= now && now < end;
-  const coverage = Number.isFinite(hour.coverageSeconds) ? Math.max(0, hour.coverageSeconds) : 0;
+  const coverage = Number.isFinite(coverageSeconds) ? Math.max(0, coverageSeconds) : 0;
   const elapsed = Math.max(0, (Math.min(end, now) - start) / 1000);
   const missing = elapsed > coverage + 2;
-  const hasMeasurement = ['uniqueVisitors', 'peakConcurrent', 'averageConcurrent'].some((metric) => typeof hour[metric] === 'number');
   if (!coverage && !hasMeasurement) return { label: 'אין נתונים', kind: 'missing', current, detail: 'לא נאספו נתונים בשעה הזו' };
   if (!coverage) return { label: current ? 'שעה נוכחית · תחילת מדידה' : 'מדידה נקודתית', kind: 'partial', current, detail: 'טרם נצבר זמן מדידה' };
   const labels = [];
   if (current) labels.push('שעה נוכחית');
   if (missing) labels.push('כיסוי חלקי');
   if (hour.limited) labels.push('נתונים מוגבלים');
-  if (hour.partial && !current && !missing && !hour.limited) labels.push('שעה חלקית');
+  if (partial && !current && !missing && !hour.limited) labels.push('שעה חלקית');
   const percentage = elapsed > 0 ? Math.min(100, Math.round(coverage / elapsed * 100)) : 100;
   return {
     label: labels.join(' · ') || 'מלא',
-    kind: missing || hour.limited || hour.partial ? 'partial' : 'complete',
+    kind: missing || hour.limited || partial ? 'partial' : 'complete',
     current,
     detail: `${formatMetric(coverage / 60)} דקות מדידה · ${percentage}% מהזמן שחלף`,
   };

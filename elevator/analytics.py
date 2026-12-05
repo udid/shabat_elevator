@@ -7,6 +7,7 @@ import logging
 import math
 import re
 import sqlite3
+from collections import Counter
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from threading import Event, RLock, Thread, current_thread
@@ -20,6 +21,7 @@ VISITOR_PATTERN = re.compile(r"[0-9a-f]{32}\Z")
 DATE_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
 HOUR = 3600
 FLOORS = tuple(range(-1, 13))
+FLOOR_BITS = {str(floor): 1 << index for index, floor in enumerate(FLOORS)}
 UNSELECTED_FLOOR = "none"
 UNREPORTED_FLOOR = "unknown"
 
@@ -42,9 +44,8 @@ class VisitorAnalytics:
 
     Saved visitor IDs deduplicate the most recently checkpointed hour. Hourly
     aggregates contain no IDs. Collection runs every 30 seconds; completed
-    hours are checkpointed even with no dashboard open. Selected-floor usage
-    stores only accumulated browser-seconds; a browser's latest reported floor
-    receives its active time, including when several tabs are open.
+    hours are checkpointed even with no dashboard open. A browser may report
+    several floors in an hour. Only its latest floor receives its active time.
     """
 
     active_window_seconds = 90
@@ -87,15 +88,24 @@ class VisitorAnalytics:
                     limited INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS current_visitors (
-                    visitor TEXT PRIMARY KEY, hour INTEGER NOT NULL
+                    visitor TEXT PRIMARY KEY, hour INTEGER NOT NULL,
+                    floor_mask INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS floor_hours (
                     start INTEGER PRIMARY KEY,
                     coverage_seconds REAL NOT NULL,
                     reported INTEGER NOT NULL,
-                    usage_seconds TEXT NOT NULL
+                    usage_seconds TEXT NOT NULL,
+                    counts TEXT
                 );
             """)
+            # Existing hours retain NULL counts: durations alone cannot recover
+            # distinct visitors or simultaneous peaks, even in the upgrade hour.
+            with self._db:
+                if "counts" not in {row[1] for row in self._db.execute("PRAGMA table_info(floor_hours)")}:
+                    self._db.execute("ALTER TABLE floor_hours ADD COLUMN counts TEXT")
+                if "floor_mask" not in {row[1] for row in self._db.execute("PRAGMA table_info(current_visitors)")}:
+                    self._db.execute("ALTER TABLE current_visitors ADD COLUMN floor_mask INTEGER NOT NULL DEFAULT 0")
             stored = self._db.execute("SELECT value FROM metadata WHERE key='started_at'").fetchone()
             self.started_at = float(stored[0]) if stored else now
             floor_started = self._db.execute("SELECT value FROM metadata WHERE key='floors_started_at'").fetchone()
@@ -109,25 +119,26 @@ class VisitorAnalytics:
             self._visitor_hour = self._hour_start(self._last)
             self._active = {}
             self._active_floors = {}
+            self._active_floor_counts = Counter()
             self._hours = {
                 row[0]: dict(unique=row[1], peak=row[2], visitor_seconds=row[3],
                              coverage=row[4], limited=bool(row[5]))
                 for row in self._db.execute("SELECT * FROM hours WHERE start >= ?",
                                             (self._retention_start(now),))
             }
-            self._visitors = {
-                row[0] for row in self._db.execute(
-                    "SELECT visitor FROM current_visitors WHERE hour=? LIMIT ?",
-                    (self._visitor_hour, self.max_hour_visitors))
-            }
+            self._visitors = dict(self._db.execute(
+                "SELECT visitor, floor_mask FROM current_visitors WHERE hour=? LIMIT ?",
+                (self._visitor_hour, self.max_hour_visitors)))
             self._floor_hours = {
-                row[0]: dict(coverage=row[1], reported=bool(row[2]), seconds=json.loads(row[3]))
-                for row in self._db.execute("SELECT * FROM floor_hours WHERE start >= ?",
+                row[0]: dict(coverage=row[1], reported=bool(row[2]), seconds=json.loads(row[3]),
+                             counts=json.loads(row[4]) if row[4] is not None else None)
+                for row in self._db.execute("SELECT start, coverage_seconds, reported, usage_seconds, counts "
+                                            "FROM floor_hours WHERE start >= ?",
                                             (self._retention_start(now),))
             }
             self._dirty_hours = set()
             self._dirty_floor_hours = set()
-            self._new_visitors = set()
+            self._dirty_visitors = set()
             self._flush(now)
             if background:
                 self._thread = Thread(target=self._run, name="elevator-analytics", daemon=True)
@@ -164,7 +175,13 @@ class VisitorAnalytics:
 
     def _floor_bucket(self, hour):
         self._dirty_floor_hours.add(hour)
-        return self._floor_hours.setdefault(hour, dict(coverage=0.0, reported=False, seconds={}))
+        return self._floor_hours.setdefault(hour, dict(coverage=0.0, reported=False, seconds={}, counts={}))
+
+    def _remove_active(self, visitor):
+        self._active.pop(visitor, None)
+        key = self._active_floors.pop(visitor, None)
+        if key is not None:
+            self._active_floor_counts[key] -= 1
 
     def _advance(self, now):
         steady = self.monotonic_clock()
@@ -177,6 +194,7 @@ class VisitorAnalytics:
             # including a restart while the wall clock is behind its checkpoint.
             self._active.clear()
             self._active_floors.clear()
+            self._active_floor_counts.clear()
             return now
         if (now - self._last > 3 * self.collection_seconds
                 or abs(wall_elapsed - elapsed) > 5 or elapsed < 0):
@@ -185,19 +203,13 @@ class VisitorAnalytics:
             self._last = now
             self._active.clear()
             self._active_floors.clear()
+            self._active_floor_counts.clear()
         cursor = self._last
         expiries = sorted((expiry, visitor) for visitor, expiry in self._active.items() if expiry <= now)
         expired = 0
-        active_count = len(self._active)
-        floor_counts = {}
-        for visitor in self._active:
-            key = self._active_floors.get(visitor, UNREPORTED_FLOOR)
-            floor_counts[key] = floor_counts.get(key, 0) + 1
         while cursor < now:
             while expired < len(expiries) and expiries[expired][0] <= cursor:
-                active_count -= 1
-                key = self._active_floors.get(expiries[expired][1], UNREPORTED_FLOOR)
-                floor_counts[key] -= 1
+                self._remove_active(expiries[expired][1])
                 expired += 1
             hour = self._hour_start(cursor)
             next_expiry = expiries[expired][0] if expired < len(expiries) else now
@@ -205,23 +217,25 @@ class VisitorAnalytics:
             elapsed = boundary - cursor
             bucket = self._bucket(hour)
             bucket["coverage"] += elapsed
-            bucket["visitor_seconds"] += elapsed * active_count
-            bucket["peak"] = max(bucket["peak"], active_count)
+            bucket["visitor_seconds"] += elapsed * len(self._active)
+            bucket["peak"] = max(bucket["peak"], len(self._active))
             floor_bucket = self._floor_bucket(hour)
             floor_bucket["coverage"] += elapsed
-            for key, count in floor_counts.items():
+            for key, count in self._active_floor_counts.items():
                 if count:
                     floor_bucket["seconds"][key] = floor_bucket["seconds"].get(key, 0.0) + elapsed * count
+                    if floor_bucket["counts"] is not None and key in FLOOR_BITS:
+                        entry = floor_bucket["counts"].setdefault(key, {"unique": 0, "peak": 0})
+                        entry["peak"] = max(entry["peak"], count)
             cursor = boundary
-        self._active = {visitor: expiry for visitor, expiry in self._active.items() if expiry > now}
-        self._active_floors = {visitor: floor for visitor, floor in self._active_floors.items()
-                               if visitor in self._active}
+        for _, visitor in expiries[expired:]:
+            self._remove_active(visitor)
         self._last = now
         hour = self._hour_start(now)
         if hour != self._visitor_hour:
             self._visitor_hour = hour
             self._visitors.clear()
-            self._new_visitors.clear()
+            self._dirty_visitors.clear()
         return now
 
     def record(self, visitor: str, floor=UNREPORTED_FLOOR) -> bool:
@@ -234,24 +248,38 @@ class VisitorAnalytics:
             if self._clock_blocked:
                 return False
             bucket = self._bucket(self._visitor_hour)
+            key = floor_key(floor)
+            floor_bucket = self._floor_bucket(self._visitor_hour) if key != UNREPORTED_FLOOR else None
             accepted = True
             if visitor in self._active or len(self._active) < self.max_active:
                 self._active[visitor] = now + self.active_window_seconds
-                key = floor_key(floor)
-                self._active_floors[visitor] = key
-                if key != UNREPORTED_FLOOR:
-                    self._floor_bucket(self._visitor_hour)["reported"] = True
+                previous = self._active_floors.get(visitor)
+                if previous != key:
+                    if previous is not None:
+                        self._active_floor_counts[previous] -= 1
+                    self._active_floor_counts[key] += 1
+                    self._active_floors[visitor] = key
+                if floor_bucket is not None:
+                    floor_bucket["reported"] = True
             else:
                 bucket["limited"] = True
                 accepted = False
             if visitor not in self._visitors:
                 if len(self._visitors) < self.max_hour_visitors:
-                    self._visitors.add(visitor)
-                    self._new_visitors.add(visitor)
+                    self._visitors[visitor] = 0
+                    self._dirty_visitors.add(visitor)
                     bucket["unique"] += 1
                 else:
                     bucket["limited"] = True
                     accepted = False
+            if key in FLOOR_BITS and floor_bucket["counts"] is not None:
+                entry = floor_bucket["counts"].setdefault(key, {"unique": 0, "peak": 0})
+                entry["peak"] = max(entry["peak"], self._active_floor_counts[key])
+                if visitor in self._visitors and not self._visitors[visitor] & FLOOR_BITS[key]:
+                    self._visitors[visitor] |= FLOOR_BITS[key]
+                    self._dirty_visitors.add(visitor)
+                    entry["unique"] += 1
+                    floor_bucket["reported"] = True
             bucket["peak"] = max(bucket["peak"], len(self._active))
             self._maybe_flush(now)
             return accepted
@@ -268,14 +296,17 @@ class VisitorAnalytics:
                      for bucket in (self._hours[hour],)])
                 self._db.execute("DELETE FROM hours WHERE start < ?", (cutoff,))
                 self._db.executemany(
-                    "INSERT OR REPLACE INTO floor_hours VALUES (?, ?, ?, ?)",
-                    [(hour, bucket["coverage"], int(bucket["reported"]), json.dumps(bucket["seconds"]))
+                    "INSERT OR REPLACE INTO floor_hours(start, coverage_seconds, reported, usage_seconds, counts) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    [(hour, bucket["coverage"], int(bucket["reported"]), json.dumps(bucket["seconds"]),
+                      json.dumps(bucket["counts"]) if bucket["counts"] is not None else None)
                      for hour in self._dirty_floor_hours if hour >= cutoff
                      for bucket in (self._floor_hours[hour],)])
                 self._db.execute("DELETE FROM floor_hours WHERE start < ?", (cutoff,))
                 self._db.execute("DELETE FROM current_visitors WHERE hour != ?", (self._visitor_hour,))
-                self._db.executemany("INSERT OR IGNORE INTO current_visitors VALUES (?, ?)",
-                                     [(visitor, self._visitor_hour) for visitor in self._new_visitors])
+                self._db.executemany("INSERT OR REPLACE INTO current_visitors(visitor, hour, floor_mask) "
+                                     "VALUES (?, ?, ?)", [(visitor, self._visitor_hour, self._visitors[visitor])
+                                                          for visitor in self._dirty_visitors])
                 self._db.execute("INSERT OR REPLACE INTO metadata VALUES ('started_at', ?)",
                                  (self.started_at,))
                 self._db.execute("INSERT OR REPLACE INTO metadata VALUES ('floors_started_at', ?)",
@@ -286,7 +317,7 @@ class VisitorAnalytics:
             self._floor_hours = {hour: bucket for hour, bucket in self._floor_hours.items() if hour >= cutoff}
             self._dirty_hours.clear()
             self._dirty_floor_hours.clear()
-            self._new_visitors.clear()
+            self._dirty_visitors.clear()
             self._last_flush = now
         except Exception:
             self._failed = True
@@ -358,6 +389,7 @@ class VisitorAnalytics:
                     "coverageSeconds": round(coverage, 3),
                     "partial": coverage < HOUR - 0.001 or hour + HOUR > now,
                     "limited": bool(bucket and bucket["limited"]),
+                    "floorMetrics": self._hour_floor_metrics(hour, now, bool(bucket and bucket["limited"])),
                 })
             return {
                 "available": True, "generatedAt": self._iso(now), "timezone": "Asia/Jerusalem",
@@ -367,6 +399,30 @@ class VisitorAnalytics:
                 "floorUsage": self._floor_snapshot(beginning, ending, now),
             }
 
+    def _hour_floor_metrics(self, hour, now, limited):
+        bucket = self._floor_hours.get(hour)
+        if not bucket or not (bucket["coverage"] or bucket["reported"]):
+            return None
+        coverage = bucket["coverage"]
+        counts = bucket["counts"]
+        values = {}
+        for key in FLOOR_BITS:
+            entry = (counts or {}).get(key)
+            seconds = bucket["seconds"].get(key, 0.0)
+            if entry or seconds:
+                values[key] = {
+                    "uniqueVisitors": (entry or {}).get("unique", 0) if counts is not None else None,
+                    "peakConcurrent": (entry or {}).get("peak", 0) if counts is not None else None,
+                    "averageConcurrent": round(seconds / coverage, 3) if coverage > 0 else None,
+                }
+        return {
+            "coverageSeconds": round(coverage, 3),
+            "countsAvailable": counts is not None,
+            "partial": coverage < HOUR - 0.001 or hour + HOUR > now or limited
+                       or bool(bucket["seconds"].get(UNREPORTED_FLOOR)),
+            "values": values,
+        }
+
     def _floor_snapshot(self, beginning, ending, now):
         buckets = [bucket for hour, bucket in self._floor_hours.items() if beginning <= hour < ending]
         coverage = sum(bucket["coverage"] for bucket in buckets)
@@ -375,10 +431,7 @@ class VisitorAnalytics:
         for bucket in buckets:
             for key, seconds in bucket["seconds"].items():
                 totals[key] = totals.get(key, 0.0) + seconds
-        active = {}
-        for visitor in self._active:
-            key = self._active_floors.get(visitor, UNREPORTED_FLOOR)
-            active[key] = active.get(key, 0) + 1
+        active = self._active_floor_counts
         elapsed = max(0, min(now, ending) - beginning)
         limited = any(bucket["limited"] for hour, bucket in self._hours.items() if beginning <= hour < ending)
         unreported = totals.get(UNREPORTED_FLOOR, 0.0)
