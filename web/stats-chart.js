@@ -1,4 +1,4 @@
-import { formatDateTime, hourParts, floorCoverageDetails } from './stats-model.js';
+import { formatDateTime, hourParts, floorCoverageDetails } from './stats-model.js?v=20261205.2';
 
 const svgNS = 'http://www.w3.org/2000/svg';
 const chartNumber = new Intl.NumberFormat('he-IL', { maximumFractionDigits: 3 });

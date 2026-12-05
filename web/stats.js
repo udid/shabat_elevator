@@ -1,6 +1,6 @@
-import { createHourlyChart } from './stats-chart.js';
-import { fetchShabbatSpans } from './stats-shabbat.js';
-import { localDate, shiftDate, validRange, formatMetric, formatDateTime, hourParts, coverageDetails, floorMetricValue } from './stats-model.js';
+import { createHourlyChart } from './stats-chart.js?v=20261205.2';
+import { fetchShabbatSpans } from './stats-shabbat.js?v=20261205.2';
+import { localDate, shiftDate, validRange, formatMetric, formatDateTime, hourParts, coverageDetails, floorMetricValue } from './stats-model.js?v=20261205.2';
 
 const $ = (id) => document.getElementById(id);
 const METRICS = {
@@ -401,3 +401,5 @@ function setupControls() {
 }
 
 setupControls();
+text('login-status', '');
+login.querySelector('button').disabled = false;

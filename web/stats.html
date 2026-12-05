@@ -5,21 +5,26 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#1b1e23">
   <meta name="robots" content="noindex,nofollow">
+  <meta http-equiv="Content-Security-Policy" content="form-action 'none'">
   <title>נתוני שימוש · מעלית שבת</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%231b1e23'/%3E%3Cpath d='M17 46V31m15 15V18m15 28V25' fill='none' stroke='%23e5b76f' stroke-width='5'/%3E%3C/svg%3E">
   <link rel="preload" href="./fonts/Heebo-Variable.ttf" as="font" type="font/ttf" crossorigin>
-  <link rel="stylesheet" href="./stats.css">
-  <script type="module" src="./stats.js"></script>
+  <link rel="stylesheet" href="./stats.css?v=20261205.2">
+  <script type="module">
+    import('./stats.js?v=20261205.2').catch(() => {
+      document.getElementById('login-status').textContent = 'טעינת מסך הכניסה נכשלה. רעננו את הדף ונסו שוב.';
+    });
+  </script>
 </head>
 <body>
   <main class="stats-shell">
-    <form id="stats-login" class="stats-login" method="post" aria-labelledby="login-title">
+    <form id="stats-login" class="stats-login" aria-labelledby="login-title">
       <p class="eyebrow">מעלית שבת</p>
       <h1 id="login-title">כניסה לנתוני השימוש</h1>
       <label for="stats-password">סיסמה</label>
       <input id="stats-password" type="password" inputmode="numeric" autocomplete="current-password" required>
-      <button type="submit">כניסה</button>
-      <p id="login-status" role="status" aria-live="polite"></p>
+      <button type="submit" disabled>כניסה</button>
+      <p id="login-status" role="status" aria-live="polite">טוען את מסך הכניסה…</p>
       <a class="back-link" href="./">לאתר המעלית <span aria-hidden="true">←</span></a>
     </form>
     <div id="stats-dashboard" hidden>

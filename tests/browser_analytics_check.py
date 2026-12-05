@@ -259,7 +259,7 @@ def main():
             context.close()
             print("PASS: unavailable browser storage preserves elevator operation")
 
-            context = prepare()
+            context = prepare(390, 844, touch=True)
             login_mode = {"response": "protected"}
             analytics_calls = []
             calendar_calls = []
@@ -275,17 +275,40 @@ def main():
 
             context.route("**/api/analytics*", login_response)
             page = context.new_page()
+            # A static host rejects native form POSTs. Exercise the period
+            # when the login HTML is visible but its module is still in flight.
+            module_url = re.compile(r"/stats\.js(?:\?.*)?$")
+            delayed_module = []
+            page.route(module_url, lambda route: delayed_module.append(route))
+            navigations = []
+            page.on("request", lambda request: navigations.append((request.method, request.url))
+                    if request.is_navigation_request() else None)
             page.on("request", lambda request: calendar_calls.append(request.url)
                     if urlsplit(request.url).hostname == "www.hebcal.com" else None)
             page.clock.install(time=NOW)
-            page.goto(base + "/stats.html", wait_until="networkidle")
+            stats_url = base + "/stats.html"
+            with page.expect_request(module_url):
+                page.goto(stats_url, wait_until="commit")
             login = page.locator("#stats-login")
+            button = login.locator('button[type="submit"]')
+            password = page.locator("#stats-password")
             dashboard = page.locator("#stats-dashboard")
             rendered_data = page.locator("#hours-table time, #floor-list li, .chart-selected")
             expect(dashboard).to_be_hidden()
             expect(login).to_be_visible()
-            expect(page.locator("#stats-password")).to_have_attribute("type", "password")
-            login.locator('button[type="submit"]').click()
+            expect(password).to_have_attribute("type", "password")
+            expect(button).to_be_disabled()
+            password.fill(TEST_PASSWORD)
+            button.tap(force=True)
+            password.press("Enter")
+            assert navigations == [("GET", stats_url)] and not analytics_calls
+            assert len(delayed_module) == 1
+            assert parse_qs(urlsplit(delayed_module[0].request.url).query).get("v")
+            delayed_module[0].continue_()
+            expect(button).to_be_enabled()
+            expect(password).to_have_value(TEST_PASSWORD)
+            password.fill("")
+            button.click()
             page.clock.run_for(31_000)
             assert not analytics_calls and not calendar_calls
             with page.expect_response("**/api/analytics*") as denied:
@@ -302,8 +325,10 @@ def main():
             expect(rendered_data).to_have_count(0)
             assert not calendar_calls
             login_mode["response"] = "protected"
-            submit_password(page)
+            password.fill(TEST_PASSWORD)
+            password.press("Enter")
             expect(dashboard).to_be_visible()
+            assert navigations == [("GET", stats_url)]
             expect(page.locator("#hours-table time")).to_have_count(24)
             page.locator("#stats-logout").click()
             expect(dashboard).to_be_hidden()
@@ -321,8 +346,19 @@ def main():
             expect(rendered_data).to_have_count(0)
             assert all(urlsplit(request.url).query == "" for request in analytics_calls)
             assert all(request.header_value("authorization") for request in analytics_calls)
+            broken = context.new_page()
+            broken.route(module_url, lambda route: route.abort())
+            broken.goto(stats_url)
+            expect(broken.locator("#login-status")).to_contain_text("רעננו")
+            expect(broken.locator('#stats-login button[type="submit"]')).to_be_disabled()
+            attempts = len(analytics_calls)
+            broken.locator("#stats-password").fill(TEST_PASSWORD)
+            broken.locator("#stats-password").press("Enter")
+            expect(broken.locator("#stats-dashboard")).to_be_hidden()
+            expect(broken.locator("#login-status")).to_contain_text("רעננו")
+            assert broken.url == stats_url and len(analytics_calls) == attempts
             context.close()
-            print("PASS: locked start, rejected passwords, legacy API, logout and revoked access")
+            print("PASS: delayed and failed mobile login module, rejected passwords, legacy API, logout and revoked access")
 
             for width, height in ((1366, 900), (390, 844), (320, 640)):
                 context = prepare(width, height, touch=width < 700)
